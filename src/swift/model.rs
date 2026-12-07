@@ -54,6 +54,10 @@ struct Builder<'a> {
     abstract_types: HashSet<ItemId>,
     /// Fields declared `let`, which no code can assign.
     immutable_fields: HashSet<ItemId>,
+    /// Fields whose setter is restricted with `private(set)` and the like.
+    read_only_fields: HashSet<ItemId>,
+    /// Structs whose fields are a `Codable` schema, read as plain values.
+    serde_types: HashSet<ItemId>,
 }
 
 impl<'a> Builder<'a> {
@@ -105,12 +109,16 @@ impl<'a> Builder<'a> {
             value_types: HashSet::new(),
             abstract_types: HashSet::new(),
             immutable_fields: HashSet::new(),
+            read_only_fields: HashSet::new(),
+            serde_types: HashSet::new(),
         })
     }
 
     fn read_symbols(&mut self, index: &Index) -> Result<(), Error> {
         let mut named = Vec::new();
         let mut let_symbols = HashSet::new();
+        let mut guarded_symbols = HashSet::new();
+        let mut codable_symbols = HashSet::new();
         for document in &index.documents {
             let Some(&file) = self.files_by_path.get(&*document.path) else {
                 continue;
@@ -135,6 +143,12 @@ impl<'a> Builder<'a> {
                         .push(occurrence.range);
                     if source.declares_let(occurrence.range) {
                         let_symbols.insert(occurrence.symbol.to_owned());
+                    }
+                    if source.declares_private_set(occurrence.range) {
+                        guarded_symbols.insert(occurrence.symbol.to_owned());
+                    }
+                    if source.conforms_to_codable(occurrence.range) {
+                        codable_symbols.insert(occurrence.symbol.to_owned());
                     }
                 }
             }
@@ -213,6 +227,22 @@ impl<'a> Builder<'a> {
             };
             if self.items[item.index()].kind == ItemKind::Field {
                 self.immutable_fields.insert(item);
+            }
+        }
+        for symbol in guarded_symbols {
+            let Some(&item) = self.symbols.get(&symbol) else {
+                continue;
+            };
+            if self.items[item.index()].kind == ItemKind::Field {
+                self.read_only_fields.insert(item);
+            }
+        }
+        for symbol in codable_symbols {
+            let Some(&item) = self.symbols.get(&symbol) else {
+                continue;
+            };
+            if self.items[item.index()].kind == ItemKind::Type && self.value_types.contains(&item) {
+                self.serde_types.insert(item);
             }
         }
         Ok(())
@@ -469,17 +499,24 @@ impl<'a> Builder<'a> {
                 let requirement = model_item
                     .parent
                     .is_some_and(|parent| self.abstract_types.contains(&parent));
-                let copies = !occurrence.write
-                    && (requirement
-                        || self.immutable_fields.contains(&property)
-                        || (matches!(
-                            kind,
-                            KIND_FIELD
-                                | KIND_GETTER
-                                | KIND_PROPERTY
-                                | KIND_STATIC_FIELD
-                                | KIND_STATIC_PROPERTY
-                        ) && source.only_reads(occurrence.range)));
+                // `let`, `private(set)` and a protocol requirement cannot be
+                // mutated from outside, so reading them is a value copy.
+                let read_only = requirement
+                    || self.immutable_fields.contains(&property)
+                    || self.read_only_fields.contains(&property);
+                // The index marks a mutating call or subscript assignment on a
+                // property as a write of it, so a write is the only mutation.
+                let mutates = occurrence.write;
+                let field_like = matches!(
+                    kind,
+                    KIND_FIELD
+                        | KIND_GETTER
+                        | KIND_PROPERTY
+                        | KIND_STATIC_FIELD
+                        | KIND_STATIC_PROPERTY
+                );
+                let copies =
+                    read_only || (!mutates && (!field_like || source.only_reads(occurrence.range)));
                 let test = self.files[file.index()].test || occurrence.test;
                 self.references.push(Reference {
                     file,
@@ -488,7 +525,7 @@ impl<'a> Builder<'a> {
                     holder: source.holder(&bodies, range.start).map(ItemId::new),
                     item,
                     copies,
-                    mutates: !copies,
+                    mutates,
                     test,
                 });
             }
@@ -508,7 +545,7 @@ impl<'a> Builder<'a> {
             module_reexports: Vec::new(),
             crate_deps: Vec::new(),
             layers: Vec::new(),
-            serde_types: Default::default(),
+            serde_types: self.serde_types,
             value_types: self.value_types,
             abstract_types: self.abstract_types,
             traits: Default::default(),
@@ -723,22 +760,27 @@ mod tests {
     }
 
     fn workspace(test: &str) -> (Workspace, std::path::PathBuf) {
+        workspace_files(
+            test,
+            &[("Model/Queue.swift", QUEUE), ("Policy/Admit.swift", POLICY)],
+        )
+    }
+
+    fn workspace_files(test: &str, files: &[(&str, &str)]) -> (Workspace, std::path::PathBuf) {
         let root = std::env::temp_dir().join(format!("deslop-swift-{}-{test}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(root.join("Sources/App/Model")).unwrap();
-        std::fs::create_dir_all(root.join("Sources/App/Policy")).unwrap();
-        std::fs::write(root.join("Sources/App/Model/Queue.swift"), QUEUE).unwrap();
-        std::fs::write(root.join("Sources/App/Policy/Admit.swift"), POLICY).unwrap();
+        for (path, text) in files {
+            let full = root.join("Sources/App").join(path);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(full, text).unwrap();
+        }
         let workspace = Workspace {
             root: root.clone(),
             build_directory: root.join(".build"),
             targets: vec![Target {
                 name: "App".to_owned(),
                 directory: "Sources/App".to_owned(),
-                sources: vec![
-                    "Model/Queue.swift".to_owned(),
-                    "Policy/Admit.swift".to_owned(),
-                ],
+                sources: files.iter().map(|(path, _)| (*path).to_owned()).collect(),
                 test: false,
             }],
         };
@@ -775,6 +817,120 @@ mod tests {
         last.symbol = push;
         last.range = at(policy, "queue.push");
         let model = build(&index, &workspace).unwrap();
+        assert_eq!(keys(&model), Vec::<String>::new());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_private_set_property_is_a_copy_when_reached_through_outside() {
+        const QUEUE: &str = "final class Queue {\n    private(set) var items: [Int] = []\n    var limit = 0\n\n    func push(_ value: Int) {\n        items.append(value)\n    }\n}\n";
+        const ADMIT: &str = "func admit(_ queue: Queue) {\n    queue.items.append(1)\n}\n";
+        let (workspace, root) = workspace_files(
+            "private-set",
+            &[("Model/Queue.swift", QUEUE), ("Policy/Admit.swift", ADMIT)],
+        );
+        let queue = "scip-swift swiftpm App . Queue#";
+        let items = "scip-swift swiftpm App . Queue#items.";
+        let limit = "scip-swift swiftpm App . Queue#limit.";
+        let push = "scip-swift swiftpm App . Queue#push().";
+        let admit = "scip-swift swiftpm App . admit().";
+        let index = Index {
+            documents: vec![
+                Document {
+                    path: Cow::Borrowed("Sources/App/Model/Queue.swift"),
+                    position_encoding: 1,
+                    symbols: vec![
+                        symbol(queue, "App.Queue", KIND_CLASS),
+                        symbol(items, "App.Queue.items : [Swift.Int]", KIND_PROPERTY),
+                        symbol(limit, "App.Queue.limit : Swift.Int", KIND_PROPERTY),
+                        symbol(push, "App.Queue.push(_: Swift.Int)", KIND_METHOD),
+                    ],
+                    occurrences: vec![
+                        occurrence(queue, at(QUEUE, "Queue"), true),
+                        occurrence(items, at(QUEUE, "items"), true),
+                        occurrence(limit, at(QUEUE, "limit"), true),
+                        occurrence(push, at(QUEUE, "push"), true),
+                        occurrence(items, at_nth(QUEUE, "items", 1), false),
+                    ],
+                },
+                Document {
+                    path: Cow::Borrowed("Sources/App/Policy/Admit.swift"),
+                    position_encoding: 1,
+                    symbols: vec![symbol(
+                        admit,
+                        "App.admit(_: App.Queue) -> ()",
+                        KIND_FUNCTION,
+                    )],
+                    occurrences: vec![
+                        occurrence(admit, at(ADMIT, "admit"), true),
+                        occurrence(items, at(ADMIT, "items"), false),
+                    ],
+                },
+            ],
+        };
+        let model = build(&index, &workspace).unwrap();
+        assert_eq!(keys(&model), Vec::<String>::new());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_codable_structs_fields_are_a_schema_read_as_values() {
+        const CONFIG: &str = "struct Config: Codable {\n    var values: [Int] = []\n    private var hidden = 0\n\n    func doubled() -> Int { values.count + hidden }\n}\n";
+        const READS: &str = "func reads(_ config: Config) {\n    config.values.contains(0)\n}\n";
+        let (workspace, root) = workspace_files(
+            "codable",
+            &[
+                ("Model/Config.swift", CONFIG),
+                ("Policy/Reads.swift", READS),
+            ],
+        );
+        let config = "scip-swift swiftpm App . Config#";
+        let values = "scip-swift swiftpm App . Config#values.";
+        let hidden = "scip-swift swiftpm App . Config#hidden.";
+        let doubled = "scip-swift swiftpm App . Config#doubled().";
+        let reads = "scip-swift swiftpm App . reads().";
+        let index = Index {
+            documents: vec![
+                Document {
+                    path: Cow::Borrowed("Sources/App/Model/Config.swift"),
+                    position_encoding: 1,
+                    symbols: vec![
+                        symbol(config, "App.Config", KIND_STRUCT),
+                        symbol(values, "App.Config.values : [Swift.Int]", KIND_PROPERTY),
+                        symbol(hidden, "App.Config.hidden : Swift.Int", KIND_PROPERTY),
+                        symbol(doubled, "App.Config.doubled() -> Swift.Int", KIND_METHOD),
+                    ],
+                    occurrences: vec![
+                        occurrence(config, at(CONFIG, "Config"), true),
+                        occurrence(values, at(CONFIG, "values"), true),
+                        occurrence(hidden, at(CONFIG, "hidden"), true),
+                        occurrence(doubled, at(CONFIG, "doubled"), true),
+                        occurrence(values, at_nth(CONFIG, "values", 1), false),
+                        occurrence(hidden, at_nth(CONFIG, "hidden", 1), false),
+                    ],
+                },
+                Document {
+                    path: Cow::Borrowed("Sources/App/Policy/Reads.swift"),
+                    position_encoding: 1,
+                    symbols: vec![symbol(
+                        reads,
+                        "App.reads(_: App.Config) -> ()",
+                        KIND_FUNCTION,
+                    )],
+                    occurrences: vec![
+                        occurrence(reads, at(READS, "reads"), true),
+                        occurrence(values, at(READS, "values"), false),
+                    ],
+                },
+            ],
+        };
+        let model = build(&index, &workspace).unwrap();
+        let config = model
+            .items
+            .iter()
+            .position(|item| item.name == "Config")
+            .unwrap();
+        assert!(model.serde_types.contains(&ItemId::new(config)));
         assert_eq!(keys(&model), Vec::<String>::new());
         std::fs::remove_dir_all(root).unwrap();
     }

@@ -169,20 +169,58 @@ impl Source {
     }
 
     /// A getter's value, or a stored property's, is only read when the code
-    /// does not immediately reach through it: `queue.count` reads a number,
-    /// `queue.items.append` works on the collection, and `queue.items[0]`
-    /// indexes it. `failure.message != nil` compares the value it read.
+    /// does not call a method on it or borrow it `inout`: `queue.count` reads a
+    /// number, `queue.items[0]` reads an element, `export?.items` reads through
+    /// an optional, and `failure.message != nil` compares the value it read.
+    /// `queue.items.append` works on the collection and `queue.items.removeAll()`
+    /// changes it, which the index marks as a write of `items` as well.
     pub fn only_reads(&self, range: Range) -> bool {
-        let Some(end) = self.offset(range.end) else {
+        let Some(mut at) = self.offset(range.end) else {
             return false;
         };
-        let Some(next) = self.next_code(end, self.code.len()) else {
-            return true;
-        };
-        match self.code[next] {
-            b'!' => self.code.get(next + 1) == Some(&b'='),
-            b'.' | b'[' | b'(' | b'?' => false,
-            _ => true,
+        loop {
+            let Some(next) = self.next_code(at, self.code.len()) else {
+                return true;
+            };
+            match self.code[next] {
+                b'?' | b'!' if self.code.get(next + 1) != Some(&b'=') => at = next + 1,
+                b'.' => {
+                    let mut name_end = next + 1;
+                    while self
+                        .code
+                        .get(name_end)
+                        .is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+                    {
+                        name_end += 1;
+                    }
+                    match self.next_code(name_end, self.code.len()) {
+                        Some(after) if matches!(self.code[after], b'(' | b'&') => return false,
+                        _ => at = name_end,
+                    }
+                }
+                b'[' => {
+                    let Some(close) = matching_square(&self.code, next) else {
+                        return false;
+                    };
+                    if let Some(after) = self.next_code(close + 1, self.code.len()) {
+                        let byte = self.code[after];
+                        let following = self.code.get(after + 1).copied();
+                        if byte == b'=' && following != Some(b'=') {
+                            return false;
+                        }
+                        if matches!(
+                            byte,
+                            b'+' | b'-' | b'*' | b'/' | b'%' | b'&' | b'|' | b'^' | b'<' | b'>'
+                        ) && following == Some(b'=')
+                        {
+                            return false;
+                        }
+                    }
+                    at = close + 1;
+                }
+                b'(' | b'&' => return false,
+                _ => return true,
+            }
         }
     }
 
@@ -196,9 +234,40 @@ impl Source {
         let line_start = self.text[..start].rfind('\n').map_or(0, |at| at + 1);
         let head = String::from_utf8_lossy(&self.code[line_start..start]);
         head.split(|c: char| !c.is_alphanumeric() && c != '_')
-            .filter(|word| *word == "let" || *word == "var")
-            .last()
+            .rfind(|word| *word == "let" || *word == "var")
             == Some("let")
+    }
+
+    /// Whether the declaration whose name starts at `range` restricts writes
+    /// to its own file or module with `private(set)`, `fileprivate(set)` or
+    /// `internal(set)`, so code outside reads a value it cannot change.
+    pub fn declares_private_set(&self, range: Range) -> bool {
+        let Some(start) = self.offset(range.start) else {
+            return false;
+        };
+        let line_start = self.text[..start].rfind('\n').map_or(0, |at| at + 1);
+        let head = String::from_utf8_lossy(&self.code[line_start..start]);
+        let compact: String = head.chars().filter(|c| !c.is_whitespace()).collect();
+        ["private(set)", "fileprivate(set)", "internal(set)"]
+            .iter()
+            .any(|modifier| compact.contains(modifier))
+    }
+
+    /// Whether the type declared at `range` names `Codable`, `Decodable` or
+    /// `Encodable` among its conformances before its body opens.
+    pub fn conforms_to_codable(&self, range: Range) -> bool {
+        let Some(start) = self.offset(range.end) else {
+            return false;
+        };
+        let limit = (start + 500).min(self.code.len());
+        let header = self.code[start..limit]
+            .split(|&byte| byte == b'{' || byte == b'}')
+            .next()
+            .unwrap_or(&[]);
+        let header = String::from_utf8_lossy(header);
+        header
+            .split(|c: char| !c.is_alphanumeric() && c != '_')
+            .any(|word| matches!(word, "Codable" | "Decodable" | "Encodable"))
     }
 
     fn next_code(&self, mut at: usize, limit: usize) -> Option<usize> {
@@ -220,17 +289,23 @@ impl Source {
 }
 
 fn matching_brace(code: &[u8], open: usize) -> Option<usize> {
+    matching(code, open, b'{', b'}')
+}
+
+fn matching_square(code: &[u8], open: usize) -> Option<usize> {
+    matching(code, open, b'[', b']')
+}
+
+fn matching(code: &[u8], open: usize, opening: u8, closing: u8) -> Option<usize> {
     let mut depth = 0usize;
     for (at, &byte) in code.iter().enumerate().skip(open) {
-        match byte {
-            b'{' => depth += 1,
-            b'}' => {
-                depth = depth.checked_sub(1)?;
-                if depth == 0 {
-                    return Some(at);
-                }
+        if byte == opening {
+            depth += 1;
+        } else if byte == closing {
+            depth = depth.checked_sub(1)?;
+            if depth == 0 {
+                return Some(at);
             }
-            _ => {}
         }
     }
     None
@@ -385,16 +460,58 @@ mod tests {
         for (text, read) in [
             ("let n = queue.count\n", true),
             ("queue.items.append(1)\n", false),
-            ("let n = queue.items[0]\n", false),
+            ("let n = queue.items[0]\n", true),
+            ("queue.items[0] = 1\n", false),
+            ("queue.items[0] += 1\n", false),
             ("_ = queue.count()\n", false),
+            ("let n = export?.items.count\n", true),
+            ("if queue.items.isEmpty { }\n", true),
         ] {
             let source = source(text);
             let name = if text.contains("items") {
                 "items"
+            } else if text.contains("export") {
+                "export"
             } else {
                 "count"
             };
             assert_eq!(source.only_reads(range(text, name)), read, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_setter_restricted_to_its_file_or_module_is_read_only_outside_it() {
+        for (text, guarded) in [
+            ("public private(set) var items: [Int] = []\n", true),
+            ("    fileprivate(set) var items = 0\n", true),
+            ("public internal(set) var items = 0\n", true),
+            ("public private var items = 0\n", false),
+            ("var items = 0\n", false),
+        ] {
+            let source = source(text);
+            assert_eq!(
+                source.declares_private_set(range(text, "items")),
+                guarded,
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_type_conforms_to_codable_when_its_header_names_one_of_its_protocols() {
+        for (text, needle, codable) in [
+            ("struct Config: Codable {\n", "Config", true),
+            ("struct Config: Equatable, Decodable {\n", "Config", true),
+            ("final class Row: Observable, Encodable {\n", "Row", true),
+            ("struct Config: Equatable {\n", "Config", false),
+            ("struct Config {\n", "Config", false),
+        ] {
+            let source = source(text);
+            assert_eq!(
+                source.conforms_to_codable(range(text, needle)),
+                codable,
+                "{text}"
+            );
         }
     }
 }

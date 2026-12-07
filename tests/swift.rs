@@ -97,7 +97,16 @@ fn a_swift_package_is_indexed_and_an_external_scip_index_gives_the_same_report()
         !keys.contains("field-leak App::Model::Config::name")
             && !keys.contains("field-leak App::Model::Config::values")
             && !keys.contains("field-leak App::Model::Tagged::label"),
-        "reading a `let`, even to call a method on what it holds, is a copy: {keys}"
+        "a Codable struct's schema is read as plain values, and reading a `let`, even to call a method on what it holds, is a copy: {keys}"
+    );
+    assert!(
+        !keys.contains("field-leak App::Model::Box::items")
+            && !keys.contains("field-leak App::Model::Box::maybe"),
+        "a `private(set)` property is read-only outside its file, so reaching into it is a copy: {keys}"
+    );
+    assert!(
+        keys.contains("shared-mutable-bag App::Model::Bag"),
+        "a class with no private fields mutated from two directories is a shared mutable bag: {keys}"
     );
     assert!(
         !keys.contains("field-leak App::Model::Labeled::label"),

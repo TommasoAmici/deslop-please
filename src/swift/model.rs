@@ -58,6 +58,8 @@ struct Builder<'a> {
     read_only_fields: HashSet<ItemId>,
     /// Structs whose fields are a `Codable` schema, read as plain values.
     serde_types: HashSet<ItemId>,
+    /// Classes annotated `@Observable`, whose properties views bind and write.
+    observable_types: HashSet<ItemId>,
 }
 
 impl<'a> Builder<'a> {
@@ -111,6 +113,7 @@ impl<'a> Builder<'a> {
             immutable_fields: HashSet::new(),
             read_only_fields: HashSet::new(),
             serde_types: HashSet::new(),
+            observable_types: HashSet::new(),
         })
     }
 
@@ -119,6 +122,7 @@ impl<'a> Builder<'a> {
         let mut let_symbols = HashSet::new();
         let mut guarded_symbols = HashSet::new();
         let mut codable_symbols = HashSet::new();
+        let mut observable_symbols = HashSet::new();
         for document in &index.documents {
             let Some(&file) = self.files_by_path.get(&*document.path) else {
                 continue;
@@ -149,6 +153,9 @@ impl<'a> Builder<'a> {
                     }
                     if source.conforms_to_codable(occurrence.range) {
                         codable_symbols.insert(occurrence.symbol.to_owned());
+                    }
+                    if source.is_observable(occurrence.range) {
+                        observable_symbols.insert(occurrence.symbol.to_owned());
                     }
                 }
             }
@@ -243,6 +250,16 @@ impl<'a> Builder<'a> {
             };
             if self.items[item.index()].kind == ItemKind::Type && self.value_types.contains(&item) {
                 self.serde_types.insert(item);
+            }
+        }
+        for symbol in observable_symbols {
+            let Some(&item) = self.symbols.get(&symbol) else {
+                continue;
+            };
+            if self.items[item.index()].kind == ItemKind::Type
+                && self.kinds.get(&symbol) == Some(&KIND_CLASS)
+            {
+                self.observable_types.insert(item);
             }
         }
         Ok(())
@@ -548,6 +565,7 @@ impl<'a> Builder<'a> {
             serde_types: self.serde_types,
             value_types: self.value_types,
             abstract_types: self.abstract_types,
+            observable_types: self.observable_types,
             traits: Default::default(),
             trait_impls: Default::default(),
             // Read from the package's git, which the index knows nothing of.
@@ -697,6 +715,13 @@ mod tests {
             write: false,
             test: false,
             enclosing: None,
+        }
+    }
+
+    fn writing(symbol: &'static str, range: crate::scip::Range) -> Occurrence<'static> {
+        Occurrence {
+            write: true,
+            ..occurrence(symbol, range, false)
         }
     }
 
@@ -931,6 +956,124 @@ mod tests {
             .position(|item| item.name == "Config")
             .unwrap();
         assert!(model.serde_types.contains(&ItemId::new(config)));
+        assert_eq!(keys(&model), Vec::<String>::new());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_observable_stores_property_is_not_a_field_leak() {
+        const STORE: &str = "@Observable final class Store {\n    var value = 0\n    private var hidden = 0\n\n    func peek() -> Int { hidden }\n}\n";
+        const WRITE: &str = "func write(_ store: Store) {\n    store.value = 1\n}\n";
+        let (workspace, root) = workspace_files(
+            "observable",
+            &[("Model/Store.swift", STORE), ("Policy/Write.swift", WRITE)],
+        );
+        let store = "scip-swift swiftpm App . Store#";
+        let value = "scip-swift swiftpm App . Store#value.";
+        let hidden = "scip-swift swiftpm App . Store#hidden.";
+        let peek = "scip-swift swiftpm App . Store#peek().";
+        let write = "scip-swift swiftpm App . write().";
+        let index = Index {
+            documents: vec![
+                Document {
+                    path: Cow::Borrowed("Sources/App/Model/Store.swift"),
+                    position_encoding: 1,
+                    symbols: vec![
+                        symbol(store, "App.Store", KIND_CLASS),
+                        symbol(value, "App.Store.value : Swift.Int", KIND_PROPERTY),
+                        symbol(hidden, "App.Store.hidden : Swift.Int", KIND_PROPERTY),
+                        symbol(peek, "App.Store.peek() -> Swift.Int", KIND_METHOD),
+                    ],
+                    occurrences: vec![
+                        occurrence(store, at(STORE, "Store"), true),
+                        occurrence(value, at(STORE, "value"), true),
+                        occurrence(hidden, at(STORE, "hidden"), true),
+                        occurrence(peek, at(STORE, "peek"), true),
+                        occurrence(hidden, at_nth(STORE, "hidden", 1), false),
+                    ],
+                },
+                Document {
+                    path: Cow::Borrowed("Sources/App/Policy/Write.swift"),
+                    position_encoding: 1,
+                    symbols: vec![symbol(
+                        write,
+                        "App.write(_: App.Store) -> ()",
+                        KIND_FUNCTION,
+                    )],
+                    occurrences: vec![
+                        occurrence(write, at(WRITE, "write"), true),
+                        writing(value, at(WRITE, "value")),
+                    ],
+                },
+            ],
+        };
+        let model = build(&index, &workspace).unwrap();
+        assert!(
+            model
+                .observable_types
+                .iter()
+                .any(|item| model.items[item.index()].name == "Store")
+        );
+        assert_eq!(keys(&model), Vec::<String>::new());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_observable_store_without_private_state_is_not_a_shared_mutable_bag() {
+        const STORE: &str = "@Observable final class Store {\n    var items: [Int] = []\n}\n";
+        const FIRST: &str = "func empty(_ store: Store) {\n    store.items = []\n}\n";
+        const SECOND: &str = "func grow(_ store: Store) {\n    store.items.append(1)\n}\n";
+        let (workspace, root) = workspace_files(
+            "observable-bag",
+            &[
+                ("Model/Store.swift", STORE),
+                ("Policy/Empty.swift", FIRST),
+                ("Use/Grow.swift", SECOND),
+            ],
+        );
+        let store = "scip-swift swiftpm App . Store#";
+        let items = "scip-swift swiftpm App . Store#items.";
+        let empty = "scip-swift swiftpm App . empty().";
+        let grow = "scip-swift swiftpm App . grow().";
+        let index = Index {
+            documents: vec![
+                Document {
+                    path: Cow::Borrowed("Sources/App/Model/Store.swift"),
+                    position_encoding: 1,
+                    symbols: vec![
+                        symbol(store, "App.Store", KIND_CLASS),
+                        symbol(items, "App.Store.items : [Swift.Int]", KIND_PROPERTY),
+                    ],
+                    occurrences: vec![
+                        occurrence(store, at(STORE, "Store"), true),
+                        occurrence(items, at(STORE, "items"), true),
+                    ],
+                },
+                Document {
+                    path: Cow::Borrowed("Sources/App/Policy/Empty.swift"),
+                    position_encoding: 1,
+                    symbols: vec![symbol(
+                        empty,
+                        "App.empty(_: App.Store) -> ()",
+                        KIND_FUNCTION,
+                    )],
+                    occurrences: vec![
+                        occurrence(empty, at(FIRST, "empty"), true),
+                        writing(items, at(FIRST, "items")),
+                    ],
+                },
+                Document {
+                    path: Cow::Borrowed("Sources/App/Use/Grow.swift"),
+                    position_encoding: 1,
+                    symbols: vec![symbol(grow, "App.grow(_: App.Store) -> ()", KIND_FUNCTION)],
+                    occurrences: vec![
+                        occurrence(grow, at(SECOND, "grow"), true),
+                        writing(items, at(SECOND, "items")),
+                    ],
+                },
+            ],
+        };
+        let model = build(&index, &workspace).unwrap();
         assert_eq!(keys(&model), Vec::<String>::new());
         std::fs::remove_dir_all(root).unwrap();
     }

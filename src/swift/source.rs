@@ -271,6 +271,23 @@ impl Source {
             .any(|word| matches!(word, "Codable" | "Decodable" | "Encodable"))
     }
 
+    /// Whether the type declared at `range` carries the `@Observable` macro,
+    /// on its own line or on an attribute line just above it.
+    pub fn is_observable(&self, range: Range) -> bool {
+        let Some(start) = self.offset(range.start) else {
+            return false;
+        };
+        let mut begin = self.text[..start].rfind('\n').map_or(0, |at| at + 1);
+        while begin > 0 {
+            let previous_start = self.text[..begin - 1].rfind('\n').map_or(0, |at| at + 1);
+            if !self.text[previous_start..begin].trim().starts_with('@') {
+                break;
+            }
+            begin = previous_start;
+        }
+        self.text[begin..start].contains("@Observable")
+    }
+
     fn next_code(&self, mut at: usize, limit: usize) -> Option<usize> {
         while at < limit {
             if !self.code[at].is_ascii_whitespace() {
@@ -494,6 +511,32 @@ mod tests {
             assert_eq!(
                 source.declares_private_set(range(text, "items")),
                 guarded,
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_observable_class_is_recognized_by_its_attribute() {
+        for (text, needle, observable) in [
+            ("@Observable final class Store {\n", "Store", true),
+            (
+                "@MainActor @Observable\npublic final class Store {\n",
+                "Store",
+                true,
+            ),
+            (
+                "@MainActor\n@Observable\nfinal class Store {\n",
+                "Store",
+                true,
+            ),
+            ("final class Store {\n", "Store", false),
+            ("@Observable struct Value {\n", "Value", true),
+        ] {
+            let source = source(text);
+            assert_eq!(
+                source.is_observable(range(text, needle)),
+                observable,
                 "{text}"
             );
         }

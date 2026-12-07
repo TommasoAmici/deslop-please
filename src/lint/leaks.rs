@@ -58,6 +58,12 @@ pub fn check(model: &Model, graph: &Graph, scope: Option<NodeId>) -> Vec<Diagnos
     for (thing, fields) in fields {
         let kept = fields.iter().any(|field| !outside.contains_key(field));
         let type_item = graph.things[thing.index()].item;
+        // An `@Observable` store is the state a view binds: its stored
+        // properties are the observation surface, written from outside by
+        // design, so neither leak rule applies to them.
+        if model.observable_types.contains(&type_item) {
+            continue;
+        }
         let is_serde = model.serde_types.contains(&type_item);
         if !kept || !working.contains(&thing) {
             if let Some(diag) = shared_mutable_bag(model, graph, thing, &fields, &outside, scope) {

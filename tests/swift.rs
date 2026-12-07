@@ -109,6 +109,12 @@ fn a_swift_package_is_indexed_and_an_external_scip_index_gives_the_same_report()
         "a class with no private fields mutated from two directories is a shared mutable bag: {keys}"
     );
     assert!(
+        !keys.contains("field-leak App::Model::Store::value")
+            && !keys.contains("shared-mutable-bag App::Model::Store")
+            && !keys.contains("shared-mutable-bag App::Model::ObservableBag"),
+        "an @Observable store is written through by its views, so its properties are not leaks: {keys}"
+    );
+    assert!(
         !keys.contains("field-leak App::Model::Labeled::label"),
         "a protocol requirement has no storage of its own: {keys}"
     );

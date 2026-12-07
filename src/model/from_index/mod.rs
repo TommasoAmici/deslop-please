@@ -136,6 +136,7 @@ impl<'a> Builder<'a> {
             // the upstream behaviour.
             value_types: Default::default(),
             abstract_types: Default::default(),
+            observable_types: Default::default(),
             traits,
             trait_impls,
             // Read from the project's git, which the index knows nothing of.

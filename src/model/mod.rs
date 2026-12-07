@@ -52,6 +52,9 @@ pub struct Model {
     /// Protocol and interface declarations: their members have no storage of
     /// their own, so a use of one is not a use of a field.
     pub abstract_types: HashSet<ItemId>,
+    /// Classes annotated `@Observable`, whose stored properties are the
+    /// observation surface a view binds and writes, not guarded state.
+    pub observable_types: HashSet<ItemId>,
     /// Workspace `trait` items.
     pub traits: HashSet<ItemId>,
     /// Observed `impl Trait for Type` blocks keyed by the trait's [`ItemId`].

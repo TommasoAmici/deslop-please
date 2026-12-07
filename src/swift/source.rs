@@ -169,11 +169,12 @@ impl Source {
     }
 
     /// A getter's value, or a stored property's, is only read when the code
-    /// does not call a method on it or borrow it `inout`: `queue.count` reads a
-    /// number, `queue.items[0]` reads an element, `export?.items` reads through
-    /// an optional, and `failure.message != nil` compares the value it read.
-    /// `queue.items.append` works on the collection and `queue.items.removeAll()`
-    /// changes it, which the index marks as a write of `items` as well.
+    /// does not call a method on it: `queue.count` reads a number,
+    /// `queue.items[0]` reads an element, `export?.items` reads through an
+    /// optional, and `failure.message != nil` compares the value it read.
+    /// `queue.items.append` works on the collection and
+    /// `queue.items.removeAll()` changes it, which the index marks as a write
+    /// of `items` as well.
     pub fn only_reads(&self, range: Range) -> bool {
         let Some(mut at) = self.offset(range.end) else {
             return false;
@@ -194,7 +195,7 @@ impl Source {
                         name_end += 1;
                     }
                     match self.next_code(name_end, self.code.len()) {
-                        Some(after) if matches!(self.code[after], b'(' | b'&') => return false,
+                        Some(after) if self.code[after] == b'(' => return false,
                         _ => at = name_end,
                     }
                 }
@@ -218,7 +219,7 @@ impl Source {
                     }
                     at = close + 1;
                 }
-                b'(' | b'&' => return false,
+                b'(' => return false,
                 _ => return true,
             }
         }
@@ -466,6 +467,7 @@ mod tests {
             ("_ = queue.count()\n", false),
             ("let n = export?.items.count\n", true),
             ("if queue.items.isEmpty { }\n", true),
+            ("let n = queue.items.isEmpty && queue.limit > 0\n", true),
         ] {
             let source = source(text);
             let name = if text.contains("items") {

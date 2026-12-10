@@ -498,22 +498,22 @@ fn a_long_file_and_a_wide_directory_are_reported_until_they_are_split() {
             std::fs::write(socket.join(format!("part{n}.rs")), part).unwrap();
         }
     };
-    // 2,000 lines, and 20 files: at the most, not past it.
-    parts(18);
+    // 2,000 lines, and 25 files: at the most, not past it.
+    parts(23);
     assert_eq!(keys(&workspace), Vec::<String>::new());
 
-    parts(19);
+    parts(24);
     std::fs::write(&kinds, padded + "pub struct Late;\n").unwrap();
     let result = run(&workspace, &[]);
     assert_eq!(result.code, Some(1));
     assert!(result.stdout.contains(
-        "error[wide-directory]: `src/socket/` is wide: it holds 21 files and directories, \
-         more than 20\n\
+        "error[wide-directory]: `src/socket/` is wide: it holds 26 files and directories, \
+         more than 25\n\
          \x20 --> src/socket/mod.rs:1:1\n\
-         \x20 = note: 21 files: datagram.rs, mod.rs, part1.rs, part10.rs, part11.rs, \
-         part12.rs, part13.rs, +14 more\n\
-         \x20                             20\n\
-         \x20   holds  ████████████████████│█ 21\n"
+         \x20 = note: 26 files: datagram.rs, mod.rs, part1.rs, part10.rs, part11.rs, \
+         part12.rs, part13.rs, +19 more\n\
+         \x20                      25\n\
+         \x20   holds  █████████████│ 26\n"
     ));
     assert!(result.stdout.contains(
         "error[long-file]: `src/kinds.rs` is long: it has 2001 lines, more than 2000\n\

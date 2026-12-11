@@ -449,14 +449,25 @@ fn circle_report(
 /// Of two as short, it takes the cheaper ties, which come first.
 fn shortest_circle<T>(ties: &[((String, String), T)]) -> Vec<usize> {
     let ((start, end), _) = &ties[0];
+    // By member, the indices of the ties written by it, in their order in
+    // `ties`: the same order the search would meet them scanning the whole
+    // slice. Indexing once keeps each step proportional to that member's own
+    // ties instead of to every tie in the circle.
+    let mut outgoing: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    for (index, ((user, _), _)) in ties.iter().enumerate() {
+        outgoing.entry(user.as_str()).or_default().push(index);
+    }
     // By member, the tie it was first reached by, going out from `end`.
     let mut reached: BTreeMap<&str, Option<usize>> = BTreeMap::from([(end.as_str(), None)]);
     let mut queue = VecDeque::from([end.as_str()]);
     while let Some(at) = queue.pop_front().filter(|&at| at != start) {
-        for (index, ((user, used), _)) in ties.iter().enumerate() {
-            if user == at && !reached.contains_key(used.as_str()) {
-                reached.insert(used, Some(index));
-                queue.push_back(used);
+        if let Some(indices) = outgoing.get(at) {
+            for &index in indices {
+                let used = ties[index].0.1.as_str();
+                if !reached.contains_key(used) {
+                    reached.insert(used, Some(index));
+                    queue.push_back(used);
+                }
             }
         }
     }

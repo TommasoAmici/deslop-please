@@ -45,6 +45,15 @@ impl Project {
         configuration: &Configuration,
         external_index: Option<&Path>,
     ) -> Result<Model, Error> {
+        let root = match self {
+            Project::Rust(workspace) => &workspace.root,
+            Project::Swift(workspace) => &workspace.root,
+        };
+        // Git reads no part of the index: start it while the model is built.
+        let history = std::thread::spawn({
+            let root = root.to_path_buf();
+            move || history::read(&root)
+        });
         let bytes = match (self, external_index) {
             (_, Some(path)) => {
                 std::fs::read(path).map_err(|e| Error::new(format!("{}: {e}", path.display())))?
@@ -53,12 +62,12 @@ impl Project {
             (Project::Swift(workspace), None) => swift::indexing::index(workspace)?,
         };
         let index = scip::read(&bytes).map_err(|e| Error::new(format!("the SCIP index: {e}")))?;
-        let (mut model, root) = match self {
-            Project::Rust(workspace) => (crate::model::build(&index, workspace)?, &workspace.root),
-            Project::Swift(workspace) => (swift::model::build(&index, workspace)?, &workspace.root),
+        let mut model = match self {
+            Project::Rust(workspace) => crate::model::build(&index, workspace)?,
+            Project::Swift(workspace) => swift::model::build(&index, workspace)?,
         };
         // The index says what the code is; git says how it has been changing.
-        model.history = history::read(root);
+        model.history = history.join().unwrap_or_default();
         Ok(model)
     }
 }

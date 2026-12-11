@@ -9,11 +9,12 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use crate::swift::cache;
 use crate::swift::Workspace;
 use crate::{Error, TOOL};
 
 pub fn index(workspace: &Workspace) -> Result<Vec<u8>, Error> {
-    let directory = cache_dir(workspace)?;
+    let directory = cache::directory(&workspace.root);
     let index = directory.join("index.scip");
     let stamp_path = directory.join("index.stamp");
     let stamp = stamp(workspace)?;
@@ -28,19 +29,10 @@ pub fn index(workspace: &Workspace) -> Result<Vec<u8>, Error> {
     std::fs::read(&index).map_err(|e| io_error(&index, e))
 }
 
-fn cache_dir(workspace: &Workspace) -> Result<PathBuf, Error> {
-    let mut hasher = DefaultHasher::new();
-    hasher.write(workspace.root.to_string_lossy().as_bytes());
-    Ok(workspace
-        .build_directory
-        .join(TOOL)
-        .join("swift")
-        .join(format!("{:016x}", hasher.finish())))
-}
-
 fn stamp(workspace: &Workspace) -> Result<String, Error> {
-    let mut stamp = version("scip-swift")?;
-    stamp.push_str(&version("swift")?);
+    let directory = cache::directory(&workspace.root);
+    let mut stamp = version("scip-swift", &directory)?;
+    stamp.push_str(&version("swift", &directory)?);
     for file in workspace.source_files()? {
         let hash = match std::fs::read(workspace.root.join(&file)) {
             Ok(bytes) => {
@@ -56,7 +48,18 @@ fn stamp(workspace: &Workspace) -> Result<String, Error> {
     Ok(stamp)
 }
 
-fn version(program: &str) -> Result<String, Error> {
+/// What `program --version` said, cached by the identity of the executable:
+/// its path and modification time. A toolchain change gives it a new identity
+/// and probes again; an unchanged one costs a file read instead of a process.
+fn version(program: &str, directory: &Path) -> Result<String, Error> {
+    let identity = program_identity(program);
+    let cache_path = directory.join(format!("{program}.version"));
+    if let Ok(text) = std::fs::read_to_string(&cache_path)
+        && let Some((cached, output)) = text.split_once('\n')
+        && cached == identity
+    {
+        return Ok(output.to_owned());
+    }
     let output = Command::new(program)
         .arg("--version")
         .output()
@@ -75,7 +78,33 @@ fn version(program: &str) -> Result<String, Error> {
             output.status
         )));
     }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    let version = String::from_utf8_lossy(&output.stdout).into_owned();
+    if std::fs::create_dir_all(directory).is_ok() {
+        let _ = std::fs::write(&cache_path, format!("{identity}\n{version}"));
+    }
+    Ok(version)
+}
+
+/// The path and modification time of the `program` on PATH, or its name if it
+/// is not there: enough to tell a toolchain change from an unchanged one.
+fn program_identity(program: &str) -> String {
+    let Some(paths) = std::env::var_os("PATH") else {
+        return program.to_owned();
+    };
+    for directory in std::env::split_paths(&paths) {
+        let candidate = directory.join(program);
+        if let Ok(metadata) = std::fs::metadata(&candidate)
+            && metadata.is_file()
+        {
+            let modified = metadata
+                .modified()
+                .ok()
+                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|age| age.as_secs());
+            return format!("{}:{modified:?}", candidate.display());
+        }
+    }
+    program.to_owned()
 }
 
 fn run_scip_swift(workspace: &Workspace, directory: &Path, index: &Path) -> Result<(), Error> {

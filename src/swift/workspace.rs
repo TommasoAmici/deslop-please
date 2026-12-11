@@ -5,11 +5,11 @@ use std::process::Command;
 
 use serde_json::Value;
 
+use crate::swift::cache;
 use crate::Error;
 
 pub struct Workspace {
     pub root: PathBuf,
-    pub build_directory: PathBuf,
     pub targets: Vec<Target>,
 }
 
@@ -30,19 +30,29 @@ impl Workspace {
                 dir.display()
             ))
         })?;
-        let output = Command::new("swift")
-            .args(["package", "describe", "--type", "json"])
-            .current_dir(&root)
-            .output()
-            .map_err(|e| Error::new(format!("cannot run swift package describe: {e}")))?;
-        if !output.status.success() {
-            return Err(Error::new(format!(
-                "swift package describe failed ({}):\n{}",
-                output.status,
-                String::from_utf8_lossy(&output.stderr).trim()
-            )));
-        }
-        let description: Value = serde_json::from_slice(&output.stdout)
+        let fingerprint = cache::fingerprint(&root)?;
+        let output = match cached_description(&root, &fingerprint) {
+            Some(output) => output,
+            None => {
+                let output = Command::new("swift")
+                    .args(["package", "describe", "--type", "json"])
+                    .current_dir(&root)
+                    .output()
+                    .map_err(|e| Error::new(format!("cannot run swift package describe: {e}")))?;
+                if !output.status.success() {
+                    return Err(Error::new(format!(
+                        "swift package describe failed ({}):\n{}",
+                        output.status,
+                        String::from_utf8_lossy(&output.stderr).trim()
+                    )));
+                }
+                if serde_json::from_slice::<Value>(&output.stdout).is_ok() {
+                    write_description(&root, &fingerprint, &output.stdout);
+                }
+                output.stdout
+            }
+        };
+        let description: Value = serde_json::from_slice(&output)
             .map_err(|e| Error::new(format!("swift package describe's output is not JSON: {e}")))?;
         Workspace::from_description(root, &description)
     }
@@ -52,11 +62,7 @@ impl Workspace {
             .iter()
             .map(Target::from_description)
             .collect::<Result<_, _>>()?;
-        Ok(Workspace {
-            build_directory: root.join(".build"),
-            root,
-            targets,
-        })
+        Ok(Workspace { root, targets })
     }
 
     /// Every file whose change can change the index: the manifest and its
@@ -92,6 +98,30 @@ impl Target {
             test: text(target, "type")? == "test",
         })
     }
+}
+
+/// The description from a run whose inputs had this fingerprint, if JSON is
+/// still there. SwiftPM's answer changes only when the manifest, its pins or
+/// the source layout changes, all of which the fingerprint covers.
+fn cached_description(root: &Path, fingerprint: &str) -> Option<Vec<u8>> {
+    let directory = cache::directory(root);
+    if std::fs::read_to_string(directory.join("description.key")).ok().as_deref()
+        != Some(fingerprint)
+    {
+        return None;
+    }
+    let bytes = std::fs::read(directory.join("description.json")).ok()?;
+    serde_json::from_slice::<Value>(&bytes).ok()?;
+    Some(bytes)
+}
+
+fn write_description(root: &Path, fingerprint: &str, description: &[u8]) {
+    let directory = cache::directory(root);
+    if std::fs::create_dir_all(&directory).is_err() {
+        return;
+    }
+    let _ = std::fs::write(directory.join("description.key"), fingerprint);
+    let _ = std::fs::write(directory.join("description.json"), description);
 }
 
 fn package_root(dir: &Path) -> Option<PathBuf> {
@@ -153,7 +183,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(workspace.root, PathBuf::from("/w"));
-        assert_eq!(workspace.build_directory, PathBuf::from("/w/.build"));
         assert_eq!(workspace.targets[0].name, "App");
         assert_eq!(
             workspace.targets[0].sources,

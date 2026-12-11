@@ -6,6 +6,7 @@
 //! between those directories form the cycle the Rust lints call a module cycle.
 
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use crate::Error;
 use crate::model::{
@@ -40,6 +41,8 @@ struct Builder<'a> {
     references: Vec<Reference>,
     wrappers: HashMap<ItemId, Wrapper>,
     files_by_path: HashMap<String, FileId>,
+    /// Each file's source, read and masked once for both passes over the index.
+    sources: HashMap<FileId, Rc<Source>>,
     targets: HashMap<String, NodeId>,
     /// A target's type or free item, by the name Swift resolves.
     items_by_name: HashMap<(String, String), ItemId>,
@@ -103,6 +106,7 @@ impl<'a> Builder<'a> {
             references: Vec::new(),
             wrappers: HashMap::new(),
             files_by_path,
+            sources: HashMap::new(),
             targets,
             items_by_name: HashMap::new(),
             symbols: HashMap::new(),
@@ -136,8 +140,10 @@ impl<'a> Builder<'a> {
                     ))
                 },
             )?;
-            let source =
-                Source::with_encoding(text, Encoding::from_scip(document.position_encoding));
+            let source = Rc::new(Source::with_encoding(
+                text,
+                Encoding::from_scip(document.position_encoding),
+            ));
             let mut definitions: HashMap<&str, Vec<crate::scip::Range>> = HashMap::new();
             for occurrence in &document.occurrences {
                 if occurrence.definition {
@@ -151,49 +157,52 @@ impl<'a> Builder<'a> {
                     if source.declares_private_set(occurrence.range) {
                         guarded_symbols.insert(occurrence.symbol.to_owned());
                     }
-                    if source.conforms_to_codable(occurrence.range) {
-                        codable_symbols.insert(occurrence.symbol.to_owned());
-                    }
-                    if source.is_observable(occurrence.range) {
-                        observable_symbols.insert(occurrence.symbol.to_owned());
-                    }
                 }
             }
+            // Parsing a symbol allocates its module and every part of its
+            // path. Both passes below need the same parse, so keep it once.
+            let parsed: Vec<_> = document
+                .symbols
+                .iter()
+                .filter_map(|information| {
+                    let name = parse(information.symbol, information.display_name)?;
+                    if !self.targets.contains_key(&name.module) {
+                        return None;
+                    }
+                    let written = name.path.last()?.clone();
+                    let definition = definitions.get(information.symbol).and_then(|ranges| {
+                        ranges
+                            .iter()
+                            .copied()
+                            .find(|&range| source.spells(range, &written))
+                    });
+                    Some((information, name, definition))
+                })
+                .collect();
             let mut source_backed = HashSet::new();
-            for information in &document.symbols {
-                let Some(name) = parse(information.symbol, information.display_name) else {
-                    continue;
-                };
-                if !self.targets.contains_key(&name.module) {
-                    continue;
-                }
-                let Some(written) = name.path.last() else {
-                    continue;
-                };
-                if definitions
-                    .get(information.symbol)
-                    .is_some_and(|ranges| ranges.iter().any(|&range| source.spells(range, written)))
-                {
+            for (_, name, definition) in &parsed {
+                if definition.is_some() {
                     source_backed.insert(name.item());
                 }
             }
-            for information in &document.symbols {
-                let Some(name) = parse(information.symbol, information.display_name) else {
-                    continue;
-                };
-                if !self.targets.contains_key(&name.module) {
-                    continue;
-                }
-                let Some(written) = name.path.last() else {
-                    continue;
-                };
-                let defined = definitions.get(information.symbol).is_some_and(|ranges| {
-                    ranges.iter().any(|&range| source.spells(range, written))
-                });
-                if !defined
+            for (information, name, definition) in parsed {
+                if definition.is_none()
                     && !(is_accessor(information.kind) && source_backed.contains(&name.item()))
                 {
                     continue;
+                }
+                // Only a type can carry conformances or @Observable. Read its
+                // declaration once here, instead of scanning 500 bytes at
+                // every definition in the document.
+                if is_type(information.kind)
+                    && let Some(range) = definition
+                {
+                    if source.conforms_to_codable(range) {
+                        codable_symbols.insert(information.symbol.to_owned());
+                    }
+                    if source.is_observable(range) {
+                        observable_symbols.insert(information.symbol.to_owned());
+                    }
                 }
                 named.push(Named {
                     information,
@@ -202,6 +211,7 @@ impl<'a> Builder<'a> {
                     module,
                 });
             }
+            self.sources.insert(file, source);
         }
         // A nested type is placed after its outer type, whichever document
         // either was declared in.
@@ -418,16 +428,9 @@ impl<'a> Builder<'a> {
             let Some(&file) = self.files_by_path.get(&*document.path) else {
                 continue;
             };
-            let text = std::fs::read_to_string(self.workspace.root.join(&*document.path)).map_err(
-                |e| {
-                    Error::new(format!(
-                        "{}: {e}",
-                        self.workspace.root.join(&*document.path).display()
-                    ))
-                },
-            )?;
-            let source =
-                Source::with_encoding(text, Encoding::from_scip(document.position_encoding));
+            let Some(source) = self.sources.get(&file).cloned() else {
+                continue;
+            };
             let mut definitions: Vec<(
                 usize,
                 ItemId,
@@ -464,18 +467,23 @@ impl<'a> Builder<'a> {
                 }
             }
             definitions.sort_by_key(|(start, _, _, _)| *start);
+            // Sorted starts make the next declaration's start the limit: one
+            // reverse pass instead of a forward scan for every definition.
+            let mut limits = vec![source.len(); definitions.len()];
+            let mut next_start = source.len();
+            for index in (0..definitions.len()).rev() {
+                if index + 1 < definitions.len() && definitions[index + 1].0 > definitions[index].0 {
+                    next_start = definitions[index + 1].0;
+                }
+                limits[index] = next_start;
+            }
             let mut bodies = Vec::new();
-            for (index, (start, item, range, enclosing)) in definitions.iter().enumerate() {
+            for (index, (_, item, range, enclosing)) in definitions.iter().enumerate() {
                 let model_item = &self.items[item.index()];
                 if !matches!(model_item.kind, ItemKind::Type | ItemKind::Function) {
                     continue;
                 }
-                let limit = definitions
-                    .iter()
-                    .skip(index + 1)
-                    .find(|(next, _, _, _)| *next > *start)
-                    .map(|(next, _, _, _)| *next)
-                    .unwrap_or(source.len());
+                let limit = limits[index];
                 // The declaration's braces or expression are the reliable body. An indexer's enclosing
                 // range can cover only the expression, leaving its first name outside the range.
                 let body = source.body_after(*range, limit).or_else(|| {
@@ -801,7 +809,6 @@ mod tests {
         }
         let workspace = Workspace {
             root: root.clone(),
-            build_directory: root.join(".build"),
             targets: vec![Target {
                 name: "App".to_owned(),
                 directory: "Sources/App".to_owned(),
@@ -1149,7 +1156,6 @@ mod tests {
         std::fs::write(root.join("Sources/App/Use/Runners.swift"), RUNNERS).unwrap();
         let workspace = Workspace {
             root: root.clone(),
-            build_directory: root.join(".build"),
             targets: vec![Target {
                 name: "App".to_owned(),
                 directory: "Sources/App".to_owned(),
@@ -1230,7 +1236,6 @@ mod tests {
         std::fs::write(root.join("Sources/App/Right/Right.swift"), right).unwrap();
         let workspace = Workspace {
             root: root.clone(),
-            build_directory: root.join(".build"),
             targets: vec![Target {
                 name: "App".to_owned(),
                 directory: "Sources/App".to_owned(),
